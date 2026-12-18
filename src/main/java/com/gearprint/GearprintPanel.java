@@ -188,7 +188,8 @@ final class GearprintPanel extends PluginPanel {
             if(index>=0)list.setSelectedIndex(index);
             else for(int i=0;i<model.size();i++){if(model.get(i).id>0){list.setSelectedIndex(i);break;}}
         }
-        list.repaint();showRecord();
+        rebuilding=false;
+list.repaint();showRecord();
     }
     private void showRecord(){
         Row row=list.getSelectedValue();
