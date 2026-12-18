@@ -3,7 +3,9 @@ package com.gearprint;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.*;
-import java.nio.file.*;
+import net.runelite.client.util.Filepath;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.util.*;
 import java.util.List;
 import java.util.logging.Level;
@@ -42,10 +44,10 @@ import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
 
-@PluginDescriptor(name="Gearprint", description="Your personal equipment history", tags={"gear","history","equipment"})
+@PluginDescriptor(name="Gearprint", internalName="gearprint", legacyDataDirectory="gearprint", description="Your personal equipment history", tags={"gear","history","equipment"})
 public class GearprintPlugin extends Plugin {
     private static final Logger LOG = Logger.getLogger(GearprintPlugin.class.getName());
-    private static final Path DIR = Paths.get(System.getProperty("user.home"), ".runelite", "gearprint");
+    private Filepath directory;
     @Inject private Client client;
     @Inject private GearprintConfig config;
     @Inject private ConfigManager configManager;
@@ -227,7 +229,7 @@ public class GearprintPlugin extends Plugin {
     private void openSetup(){SwingUtilities.invokeLater(()->{panel.showSetup();toolbar.openPanel(nav);});}
 
 
-    @Override protected void startUp() {
+@Override protected void startUp() throws IOException { directory = getPluginDirectory();
         panel = new GearprintPanel(this::deleteDrop);
         BufferedImage icon = new BufferedImage(24,24,BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = icon.createGraphics();
@@ -293,11 +295,11 @@ public class GearprintPlugin extends Plugin {
         if (elapsed % 50 == 0) save();
         if (changed || elapsed % 5 == 1) publish(storageFailed ? "Storage error — history not saved" : "Live equipment history");
     }
-    private Path file() { return DIR.resolve(Long.toUnsignedString(account) + ".properties"); }
+    private Filepath file() { return directory.join(Long.toUnsignedString(account) + ".properties"); }
     private void load() {
-        if (!Files.exists(file())) return;
+        if (!file().exists()) return;
         Properties p = new Properties();
-        try (InputStream in = Files.newInputStream(file())) {
+        try (InputStream in = file().openInputStream()) {
             p.load(in);
             int count=Integer.parseInt(p.getProperty("snapshotCount","0"));
             for(int i=0;i<count;i++)bigDrops.add(DropSnapshot.read(p,i));
@@ -321,14 +323,14 @@ public class GearprintPlugin extends Plugin {
         for(int i=0;i<bigDrops.size();i++)bigDrops.get(i).write(p,i);
         lastKc.forEach((k,v)->p.setProperty("kc."+k,Long.toString(v)));
         try {
-            Files.createDirectories(DIR);
-            Path tmp = Files.createTempFile(DIR, "gearprint-", ".tmp");
+            directory.createDirectories();
+           Filepath tmp = directory.createTempFile("gearprint-", ".tmp");
             try {
-                try (OutputStream out = Files.newOutputStream(tmp)) { p.store(out, "Gearprint history"); }
-                try { Files.move(tmp, file(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
-                catch (AtomicMoveNotSupportedException ex) { Files.move(tmp, file(), StandardCopyOption.REPLACE_EXISTING); }
+                try (OutputStream out = tmp.openOutputStream()) { p.store(out, "Gearprint history"); }
+                try { tmp.moveTo(file(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
+               catch (AtomicMoveNotSupportedException ex) { tmp.moveTo(file(), StandardCopyOption.REPLACE_EXISTING); }
                 dirty = false;
-            } finally { Files.deleteIfExists(tmp); }
+            } finally { tmp.deleteIfExists(); }
         } catch (IOException ex) {
             storageFailed = true;
             LOG.log(Level.WARNING, "Gearprint could not save history", ex);
