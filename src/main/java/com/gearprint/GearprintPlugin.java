@@ -27,7 +27,7 @@ import net.runelite.api.MenuAction;
 import net.runelite.api.MenuEntry;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.widgets.Widget;
-import net.runelite.api.widgets.WidgetID;
+import net.runelite.api.gameval.InterfaceID;
 import net.runelite.client.game.ItemStack;
 import net.runelite.client.game.ItemStats;
 import net.runelite.client.plugins.loottracker.LootReceived;
@@ -201,8 +201,8 @@ public class GearprintPlugin extends Plugin {
         if(!ready())return;
         for(MenuEntry entry:e.getMenuEntries()){
             int group=entry.getParam1()>>>16;
-            boolean worn=group==WidgetID.EQUIPMENT_GROUP_ID||group==84;
-            if(group!=WidgetID.INVENTORY_GROUP_ID&&group!=WidgetID.BANK_GROUP_ID&&group!=WidgetID.BANK_INVENTORY_GROUP_ID&&!worn&&group!=WidgetID.EQUIPMENT_INVENTORY_GROUP_ID)continue;
+            boolean worn=group==InterfaceID.WORNITEMS||group==84;
+            if(group!=InterfaceID.INVENTORY&&group!=InterfaceID.BANKMAIN&&group!=InterfaceID.BANKSIDE&&!worn&&group!=InterfaceID.EQUIPMENT_SIDE)continue;
             if(entry.getOption().toLowerCase(Locale.ROOT).contains("equipment stats")){
                 client.getMenu().createMenuEntry(1).setOption("View Full Setup").setTarget("Gearprint").setType(MenuAction.RUNELITE).onClick(x->openSetup());
                 return;
