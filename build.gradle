@@ -10,7 +10,7 @@ dependencies {
     testImplementation "net.runelite:jshell:${runeLiteVersion}"
 }
 group = 'com.gearprint'
-version = '0.1.0'
+version = '1.0.0'
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release.set(11)
