@@ -16,11 +16,15 @@ import net.runelite.client.config.ConfigManager;
 import net.runelite.client.events.ConfigChanged;
 import javax.swing.SwingUtilities;
 import net.runelite.api.Client;
+import net.runelite.client.Notifier;
 import net.runelite.api.GameState;
 import net.runelite.api.Item;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.MenuOpened;
+import net.runelite.api.events.MenuOptionClicked;
+import net.runelite.client.callback.ClientThread;
+import net.runelite.client.game.ItemVariationMapping;
 import net.runelite.api.events.WidgetLoaded;
 import net.runelite.api.events.HitsplatApplied;
 import net.runelite.api.events.ActorDeath;
@@ -49,6 +53,8 @@ public class GearprintPlugin extends Plugin {
     private static final Logger LOG = Logger.getLogger(GearprintPlugin.class.getName());
     private Filepath directory;
     @Inject private Client client;
+    @Inject private Notifier notifier;
+    @Inject private ClientThread clientThread;
     @Inject private GearprintConfig config;
     @Inject private ConfigManager configManager;
     @Provides GearprintConfig provideConfig(ConfigManager manager){return manager.getConfig(GearprintConfig.class);}
@@ -70,6 +76,96 @@ public class GearprintPlugin extends Plugin {
     private static final Pattern KC=Pattern.compile("^Your (.+?) (?:kill|completion) count is: ([0-9,]+)\\.?$",Pattern.CASE_INSENSITIVE);
     private static final String CLOG="New item added to your collection log: ";
     private boolean deathRecorded=false;
+    private final Map<Integer,Set<String>> completedBaseline=new HashMap<>();
+    private void resetCombatSupplies(){completedBaseline.clear();}
+    private void checkGoals(Set<Integer> worn){
+        List<String> notifications=new ArrayList<>();
+        for(int id:worn){
+            GearRecord r=records.get(id);if(r==null)continue;
+            Set<String> prev=completedBaseline.get(id);
+            Set<String> current=new HashSet<>();
+            for(Map.Entry<String,Long> g:MilestoneGoals.targets(config,r).entrySet()){
+                String key=MilestoneGoals.id(g.getKey(),g.getValue());
+                if(MilestoneGoals.value(r,g.getKey())<g.getValue())continue;
+                current.add(key);
+                if(prev!=null&&!prev.contains(key)&&!r.achieved.containsKey(key)){
+                    r.achieved.put(key,System.currentTimeMillis());dirty=true;
+                    if(config.notifyGoals())notifications.add(r.name+": "+g.getKey());
+                }
+            }
+            completedBaseline.put(id,current);
+        }
+        if(!notifications.isEmpty())notifier.notify("Gearprint milestone: "+notifications.get(0)+(notifications.size()>1?" (+"+(notifications.size()-1)+" more)":""));
+    }
+    private final Deque<PendingSupply> pendingSupplies=new ArrayDeque<>();
+    private static final class PendingSupply {
+        final SupplyUsage usage; final int id, tick;
+        PendingSupply(SupplyUsage u,int i,int t){usage=u;id=i;tick=t;}
+    }
+    @Subscribe public synchronized void onMenuOptionClicked(MenuOptionClicked event){
+        if(!ready())return;
+        MenuEntry entry=event.getMenuEntry();
+        int group=entry.getParam1()>>>16;
+        String option=entry.getOption();
+        if(group!=InterfaceID.INVENTORY)return;
+        if(!"Eat".equalsIgnoreCase(option)&&!"Drink".equalsIgnoreCase(option))return;
+        int id=entry.getItemId();
+        if(id<=0&&entry.getWidget()!=null)id=entry.getWidget().getItemId();
+        if(id<=0)return;
+        SupplyUsage usage=SupplyUsage.from(items.getItemComposition(id).getName(),"Drink".equalsIgnoreCase(option));
+        if(usage==null)return;
+        pendingSupplies.removeIf(x->elapsed-x.tick>4);
+        if(pendingSupplies.size()>=24)pendingSupplies.removeFirst();
+        pendingSupplies.addLast(new PendingSupply(usage,id,elapsed));
+    }
+    private void observeSupply(String msg){
+        pendingSupplies.removeIf(x->elapsed-x.tick>4);
+        Iterator<PendingSupply> it=pendingSupplies.iterator();
+        while(it.hasNext()){
+            PendingSupply pending=it.next();
+            SupplyUsage u=pending.usage;
+            if(!u.confirms(msg))continue;
+            it.remove();
+            // Prefer full potion or food price, divided by its number of doses/bites.
+            int priceId=pending.id, portions=u.portions;
+            if(u.fullPortions>1){
+                for(int variant:ItemVariationMapping.getVariations(ItemVariationMapping.map(pending.id))){
+                    String name=items.getItemComposition(variant).getName();
+                    SupplyUsage other=SupplyUsage.from(name,u.drink);
+                    if(other!=null&&other.base.equalsIgnoreCase(u.base)&&other.portions==u.fullPortions){
+                        priceId=variant;portions=other.portions;break;
+                    }
+                }
+            }
+            long price=items.getItemPriceWithSource(priceId,true);
+            if(price<=0&&priceId!=pending.id){price=items.getItemPriceWithSource(pending.id,true);portions=u.portions;}
+            long cost=u.cost(price,portions);
+            for(GearRecord r:wornNow())r.addSupply(u.key,Math.max(0,cost),cost>=0);
+            dirty=true;
+            return;
+        }
+    }
+    private synchronized void editRecord(long expectedAccount,int id,String action,String value){
+        if(!ready()||account!=expectedAccount||storageFailed)return;
+        GearRecord r=records.get(id);
+        if(r==null)return;
+        GearRecord before=r.copy();
+        switch(action){
+            case "delete":
+                ItemContainer c=client.getItemContainer(InventoryID.WORN);
+                if(c==null)return;
+                for(int slot:SLOTS){Item i=c.getItem(slot);if(i!=null&&i.getId()==id&&i.getQuantity()>0){publish("Unequip item before deleting");return;}}
+                records.remove(id);break;
+            case "reset":r.resetStats();completedBaseline.remove(id);break;
+            case "goals":r.personalGoals=value;completedBaseline.remove(id);break;
+            case "favourite":r.favourite=Boolean.parseBoolean(value);break;
+            case "notes":r.notes=value;break;
+            default:return;
+        }
+        dirty=true;save();
+        if(storageFailed)records.put(id,before);
+        publish(storageFailed?"Storage error - history not saved":"Live equipment history");
+    }
     private boolean ready(){return account!=-1L && client.getGameState()==GameState.LOGGED_IN && client.getAccountHash()==account;}
     private synchronized void deleteDrop(DropSnapshot drop) {
         if (!ready() || storageFailed || drop == null) return;
@@ -131,8 +227,11 @@ public class GearprintPlugin extends Plugin {
         dirty=true;
     }
     @Subscribe public synchronized void onChatMessage(ChatMessage e){
-        if(!ready()||e.getType()!=ChatMessageType.GAMEMESSAGE)return;
+        if(!ready())return;
+        if(e.getType()!=ChatMessageType.GAMEMESSAGE&&e.getType()!=ChatMessageType.SPAM)return;
         String msg=e.getMessage().replaceAll("<[^>]*>","").trim();
+        observeSupply(msg);
+        if(e.getType()!=ChatMessageType.GAMEMESSAGE)return;
         Matcher m=KC.matcher(msg);
         if(m.matches()){
             String boss=m.group(1);
@@ -150,16 +249,23 @@ public class GearprintPlugin extends Plugin {
             }
         }
     }
-    @Subscribe public void onConfigChanged(ConfigChanged e){
-        if(!"gearprint".equals(e.getGroup())||!"minimumDropValue".equals(e.getKey()))return;
-        String raw=e.getNewValue();
+    private static final Set<String> FORMATTED_GOALS=Set.of("goalHours","goalDamage","goalTaken","goalBosses","goalLoot","goalCost");
+    private void formatNumericSetting(String key,String raw){
         Long parsed=DropSnapshot.parseMinimum(raw);
         if(parsed==null)return;
         String formatted=GearRecord.number(parsed);
         if(!formatted.equals(raw))SwingUtilities.invokeLater(()->{
-            if(Objects.equals(raw,configManager.getConfiguration("gearprint","minimumDropValue")))
-                configManager.setConfiguration("gearprint","minimumDropValue",formatted);
+            if(Objects.equals(raw,configManager.getConfiguration("gearprint",key)))
+                configManager.setConfiguration("gearprint",key,formatted);
         });
+    }
+    @Subscribe public void onConfigChanged(ConfigChanged e){
+        if(!"gearprint".equals(e.getGroup()))return;
+        String key=e.getKey();
+        if("minimumDropValue".equals(key)||FORMATTED_GOALS.contains(key))
+            formatNumericSetting(key,e.getNewValue());
+        if(!"minimumDropValue".equals(key)&&!"expandedSections".equals(key))
+            clientThread.invokeLater(()->{completedBaseline.clear();if(ready())publish("Live equipment history");});
     }
     @Subscribe public synchronized void onLootReceived(LootReceived e){
         if(!ready())return;
@@ -193,7 +299,7 @@ public class GearprintPlugin extends Plugin {
             }
         }
         for(GearRecord r:wornNow()){
-            r.loot+=total;
+            r.loot+=total; r.trackedLoot+=total;
             if(best>r.biggest){r.biggest=best;r.biggestName=bestName;}
         }
         dirty=true;
@@ -229,8 +335,13 @@ public class GearprintPlugin extends Plugin {
     private void openSetup(){SwingUtilities.invokeLater(()->{panel.showSetup();toolbar.openPanel(nav);});}
 
 
-@Override protected void startUp() throws IOException { directory = getPluginDirectory();
-        panel = new GearprintPanel(this::deleteDrop);
+    @Override protected void startUp() throws IOException { directory = getPluginDirectory();
+        panel = new GearprintPanel(
+                (expected,drop)->clientThread.invokeLater(()->{if(account==expected)deleteDrop(drop);}),
+                (expected,id,action,value)->clientThread.invokeLater(()->editRecord(expected,id,action,value)),
+                configManager.getConfiguration("gearprint","expandedSections"),
+                sections->configManager.setConfiguration("gearprint","expandedSections",sections));
+        panel.setConfig(config);
         BufferedImage icon = new BufferedImage(24,24,BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = icon.createGraphics();
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -241,22 +352,24 @@ public class GearprintPlugin extends Plugin {
         g.dispose();
         nav = NavigationButton.builder().tooltip("Gearprint").icon(icon).priority(10).panel(panel).build();
         toolbar.addNavigation(nav);
+        for(String key:FORMATTED_GOALS)
+            formatNumericSetting(key,configManager.getConfiguration("gearprint",key));
     }
 
     @Override protected synchronized void shutDown() {
         save();
         if (nav != null) toolbar.removeNavigation(nav);
-        records.clear(); bigDrops.clear(); equipped.clear(); currentSlots.clear(); icons.clear(); lastKc.clear(); account = -1L;
+        records.clear(); bigDrops.clear(); equipped.clear(); currentSlots.clear(); icons.clear(); lastKc.clear(); pendingSupplies.clear(); resetCombatSupplies(); account = -1L;
         dirty = false; storageFailed = false; elapsed = 0;
     }
 
     @Subscribe public synchronized void onGameStateChanged(GameStateChanged event) {
         if (event.getGameState() == GameState.LOGIN_SCREEN || event.getGameState() == GameState.HOPPING ||
-            event.getGameState() == GameState.CONNECTION_LOST) {
+                event.getGameState() == GameState.CONNECTION_LOST) {
             save();
-            equipped.clear(); currentSlots.clear();
+            equipped.clear(); currentSlots.clear(); pendingSupplies.clear();resetCombatSupplies();
             GearprintPanel target=panel;
-            if(target!=null) SwingUtilities.invokeLater(()->target.update(Collections.emptyList(),Collections.emptyMap(),Collections.emptyMap(),"Paused - log in to track gear","",Collections.emptyList()));
+            if(target!=null) SwingUtilities.invokeLater(()->target.update(-1L,Collections.emptyList(),Collections.emptyMap(),Collections.emptyMap(),"Paused - log in to track gear","",Collections.emptyList()));
         }
     }
 
@@ -266,13 +379,13 @@ public class GearprintPlugin extends Plugin {
         if (current == -1L) return;
         if (account != current) {
             save();
-            records.clear(); bigDrops.clear(); equipped.clear(); currentSlots.clear(); icons.clear(); lastKc.clear(); deathRecorded=false; elapsed = 0; dirty = false;
+            records.clear(); bigDrops.clear(); equipped.clear(); currentSlots.clear(); icons.clear(); lastKc.clear(); pendingSupplies.clear();resetCombatSupplies(); deathRecorded=false; elapsed = 0; dirty = false;
             storageFailed = false; account = current; load();
         }
         ItemContainer container = client.getItemContainer(InventoryID.WORN);
         if (container == null) {
             equipped.clear();
-            currentSlots.clear();
+            currentSlots.clear();resetCombatSupplies();
             publish(storageFailed ? "Storage error - history not saved" : "Live equipment history");
             return;
         }
@@ -291,7 +404,9 @@ public class GearprintPlugin extends Plugin {
         if(client.getLocalPlayer().getHealthRatio()>0)deathRecorded=false;
         boolean changed = !nowEquipped.equals(equipped);
         equipped = nowEquipped;
+        checkGoals(nowEquipped);
         elapsed++;
+        pendingSupplies.removeIf(x->elapsed-x.tick>4);
         if (elapsed % 50 == 0) save();
         if (changed || elapsed % 5 == 1) publish(storageFailed ? "Storage error — history not saved" : "Live equipment history");
     }
@@ -305,7 +420,7 @@ public class GearprintPlugin extends Plugin {
             for(int i=0;i<count;i++)bigDrops.add(DropSnapshot.read(p,i));
             for(String key:p.stringPropertyNames()) if(key.startsWith("kc.")) lastKc.put(key.substring(3),Long.parseLong(p.getProperty(key)));
             for (String key : p.stringPropertyNames()) {
-                if (key.endsWith(".name")) {
+                if (key.matches("[0-9]+\\.name")) {
                     int id = Integer.parseInt(key.substring(0, key.length()-5));
                     records.put(id, GearRecord.read(id, p));
                 }
@@ -324,11 +439,11 @@ public class GearprintPlugin extends Plugin {
         lastKc.forEach((k,v)->p.setProperty("kc."+k,Long.toString(v)));
         try {
             directory.createDirectories();
-           Filepath tmp = directory.createTempFile("gearprint-", ".tmp");
+            Filepath tmp = directory.createTempFile("gearprint-", ".tmp");
             try {
                 try (OutputStream out = tmp.openOutputStream()) { p.store(out, "Gearprint history"); }
                 try { tmp.moveTo(file(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
-               catch (AtomicMoveNotSupportedException ex) { tmp.moveTo(file(), StandardCopyOption.REPLACE_EXISTING); }
+                catch (AtomicMoveNotSupportedException ex) { tmp.moveTo(file(), StandardCopyOption.REPLACE_EXISTING); }
                 dirty = false;
             } finally { tmp.deleteIfExists(); }
         } catch (IOException ex) {
@@ -348,6 +463,7 @@ public class GearprintPlugin extends Plugin {
         List<DropSnapshot> drops=new ArrayList<>(bigDrops);
         GearprintPanel target = panel;
         String name=client.getLocalPlayer()==null?"":client.getLocalPlayer().getName();
-        if (target != null) SwingUtilities.invokeLater(() -> target.update(snapshot, worn, art, status, name, drops));
+        long snapshotAccount=account;
+        if (target != null) SwingUtilities.invokeLater(() -> target.update(snapshotAccount,snapshot, worn, art, status, name, drops));
     }
 }
